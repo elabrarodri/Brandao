@@ -1,9 +1,11 @@
 import fs from 'fs/promises';
+import path from 'path';
 import { chromium } from 'playwright';
 
 const LOGIN_URL = 'https://app.faz.adv.br/#/login';
 const PUBLICACOES_URL = 'https://app.faz.adv.br/#/publicacoes/nao-lidas';
 const OUTPUT_PATH = 'data/publicacoes.json';
+const DEBUG_DIR = 'tmp-debug';
 
 const EMAIL = process.env.FAZ_EMAIL;
 const SENHA = process.env.FAZ_SENHA;
@@ -13,7 +15,17 @@ if (!EMAIL || !SENHA) {
   process.exit(1);
 }
 
-const text = async (locator) => (await locator.textContent())?.trim() || '';
+async function ensureDir(filePath) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+}
+
+async function saveDebug(page, reason) {
+  await fs.mkdir(DEBUG_DIR, { recursive: true });
+  await page.screenshot({ path: `${DEBUG_DIR}/erro.png`, fullPage: true }).catch(() => {});
+  const html = await page.content().catch(() => '<html><body>Sem conteúdo</body></html>');
+  await fs.writeFile(`${DEBUG_DIR}/erro.html`, html, 'utf8').catch(() => {});
+  await fs.writeFile(`${DEBUG_DIR}/motivo.txt`, `${reason}\n`, 'utf8').catch(() => {});
+}
 
 async function run() {
   const browser = await chromium.launch({ headless: true });
@@ -22,11 +34,14 @@ async function run() {
   try {
     await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
 
-    const emailSelector = 'input[type="email"], input[name*="mail" i], input[placeholder*="mail" i], input[type="text"]';
-    const senhaSelector = 'input[type="password"], input[name*="senha" i], input[placeholder*="senha" i]';
+    const emailField = page.locator('input[type="email"], input[name*="mail" i], input[placeholder*="mail" i], input[type="text"]').first();
+    const senhaField = page.locator('input[type="password"], input[name*="senha" i], input[placeholder*="senha" i]').first();
 
-    await page.locator(emailSelector).first().fill(EMAIL);
-    await page.locator(senhaSelector).first().fill(SENHA);
+    await emailField.waitFor({ timeout: 30000 });
+    await senhaField.waitFor({ timeout: 30000 });
+
+    await emailField.fill(EMAIL);
+    await senhaField.fill(SENHA);
 
     const btnEntrar = page.getByRole('button', { name: /entrar|acessar|login/i }).first();
     if (await btnEntrar.isVisible().catch(() => false)) {
@@ -35,38 +50,50 @@ async function run() {
       await page.keyboard.press('Enter');
     }
 
-    await page.waitForURL(/#\/(home|dashboard|publicacoes)/i, { timeout: 120000 }).catch(() => {});
-    await page.goto(PUBLICACOES_URL, { waitUntil: 'networkidle', timeout: 120000 });
+    await page.waitForTimeout(5000);
+    await page.goto(PUBLICACOES_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
+    await page.waitForTimeout(5000);
 
-    const cards = page.locator('mat-card, .mat-card, .card, tr, li').filter({ hasText: /publica|processo|tribunal|diário|diario/i });
-    const count = await cards.count();
+    const rows = page.locator('mat-card, .mat-card, tr, tbody tr, li, .card, .list-group-item');
+    const count = await rows.count();
 
-    const itens = [];
+    const publicacoes = [];
+    const vistos = new Set();
+
     for (let i = 0; i < count; i += 1) {
-      const card = cards.nth(i);
-      const conteudo = (await card.innerText()).trim();
-      if (!conteudo || conteudo.length < 20) continue;
+      const conteudo = (await rows.nth(i).innerText().catch(() => '')).trim();
+      if (conteudo.length < 30) continue;
 
-      let data = '';
+      const assinatura = conteudo.replace(/\s+/g, ' ').slice(0, 280);
+      if (vistos.has(assinatura)) continue;
+      vistos.add(assinatura);
+
       const dataMatch = conteudo.match(/\b\d{2}\/\d{2}\/\d{4}\b/);
-      if (dataMatch) data = dataMatch[0];
 
-      itens.push({
+      publicacoes.push({
         id: `${Date.now()}-${i}`,
-        data,
+        data: dataMatch ? dataMatch[0] : '',
         conteudoCompleto: conteudo,
       });
+    }
+
+    if (publicacoes.length === 0) {
+      throw new Error('Nenhuma publicação encontrada. Verifique seletores/login.');
     }
 
     const payload = {
       origem: PUBLICACOES_URL,
       atualizadoEm: new Date().toISOString(),
-      total: itens.length,
-      publicacoes: itens,
+      total: publicacoes.length,
+      publicacoes,
     };
 
+    await ensureDir(OUTPUT_PATH);
     await fs.writeFile(OUTPUT_PATH, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    console.log(`Arquivo atualizado: ${OUTPUT_PATH} (${itens.length} publicações)`);
+    console.log(`Arquivo atualizado: ${OUTPUT_PATH} (${publicacoes.length} publicações)`);
+  } catch (err) {
+    await saveDebug(page, String(err));
+    throw err;
   } finally {
     await browser.close();
   }

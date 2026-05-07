@@ -21,9 +21,9 @@ jobs:
           node-version: '20'
 
       - name: Instalar dependências
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
-      - name: Instalar browsers do Playwright
+      - name: Instalar browser Chromium (Playwright)
         run: npx playwright install --with-deps chromium
 
       - name: Extrair publicações
@@ -31,6 +31,14 @@ jobs:
           FAZ_EMAIL: ${{ secrets.FAZ_EMAIL }}
           FAZ_SENHA: ${{ secrets.FAZ_SENHA }}
         run: node scripts/sync-publicacoes.mjs
+
+      - name: Upload de artefatos de debug
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-faz-sync
+          path: tmp-debug/
+          if-no-files-found: ignore
 
       - name: Commit e push
         run: |
